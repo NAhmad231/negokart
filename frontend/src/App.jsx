@@ -5,9 +5,18 @@ import RetailerDashboard from './RetailerDashboard';
 import WholesalerDashboard from './WholesalerDashboard';
 import Landing from './Landing';
 import Navbar from './Navbar';
+import AuthStatus from './AuthStatus';
+import { mockVerifyToken } from './mockAuth';
 
 function getRoleFromToken(token) {
   try {
+    // First try mock token verification
+    const mockPayload = mockVerifyToken(token);
+    if (mockPayload) {
+      return mockPayload.role;
+    }
+    
+    // Fallback to regular JWT parsing
     const payload = JSON.parse(atob(token.split('.')[1]));
     return payload.role;
   } catch {
@@ -28,7 +37,8 @@ function App() {
   if (token) {
     const role = getRoleFromToken(token);
     return (
-      <div style={{ background: '#0b1220', minHeight: '100vh' }}>
+      <div style={{ background: '#ffffff', minHeight: '100vh' }}>
+        <AuthStatus />
         <Navbar isAuthenticated={true} role={role} onLogoutClick={handleLogout} />
         {role === 'retailer' ? <RetailerDashboard token={token} /> : null}
         {role === 'wholesaler' ? <WholesalerDashboard token={token} /> : null}
@@ -41,10 +51,10 @@ function App() {
   }
 
   if (view === 'login') {
-    return <Login onLogin={setToken} />;
+    return <Login onLogin={setToken} onBackClick={() => setView('landing')} />;
   }
 
-  return <Register />;
+  return <Register onBackClick={() => setView('landing')} />;
 }
 
 export default App;

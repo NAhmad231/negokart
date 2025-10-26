@@ -2,7 +2,7 @@ from fastapi import FastAPI, HTTPException, Depends
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, Float
+from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, Float, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from passlib.context import CryptContext
@@ -22,32 +22,112 @@ import httpx
 import re
 import logging
 
+# Setup logging first
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("negokart.backend")
+
 # Database setup
 DATABASE_URL = os.getenv("DATABASE_URL")
 if DATABASE_URL:
-    # Ensure SQLAlchemy uses psycopg driver when a Postgres URL is provided
-    if DATABASE_URL.startswith("postgresql://"):
+    logger.info(f"Using PostgreSQL database: {DATABASE_URL[:20]}...")
+    # Normalize Postgres URLs from common providers (Render, Heroku, etc.)
+    # Accept both "postgres://" and "postgresql://" and ensure psycopg driver is used
+    if DATABASE_URL.startswith("postgres://"):
+        DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+    elif DATABASE_URL.startswith("postgresql://"):
         DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+    # Ensure SSL is required in hosted environments if not present
+    if DATABASE_URL.startswith("postgresql+psycopg://") and "sslmode=" not in DATABASE_URL:
+        sep = "&" if "?" in DATABASE_URL else "?"
+        DATABASE_URL = f"{DATABASE_URL}{sep}sslmode=require"
     engine = create_engine(DATABASE_URL)
 else:
-    # Default to local SQLite for demo/dev
+    logger.info("Using SQLite database (local development)")
+    # Default to SQLite file in current directory for local development
     DATABASE_URL = "sqlite:///./test.db"
     engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 # JWT config
-SECRET_KEY = "secretkeyforjwt" 
+SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key-change-in-production")
 ALGORITHM = "HS256"
 
-# Password hashing
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# Password hashing - use a more reliable approach
+import hashlib
+import secrets
 
-def get_password_hash(password):
-    return pwd_context.hash(password)
+# Simple but secure password hashing for production
+def simple_hash_password(password: str) -> str:
+    """Create a secure hash of the password"""
+    salt = secrets.token_hex(16)
+    password_hash = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), 100000)
+    return f"{salt}:{password_hash.hex()}"
 
-def verify_password(plain_password, hashed_password):
-    return pwd_context.verify(plain_password, hashed_password)
+def simple_verify_password(password: str, hashed: str) -> bool:
+    """Verify a password against its hash"""
+    try:
+        salt, stored_hash = hashed.split(':')
+        password_hash = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), 100000)
+        return password_hash.hex() == stored_hash
+    except:
+        return False
+
+# Try to use bcrypt if available, otherwise fall back to simple hashing
+try:
+    pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+    # Test bcrypt to see if it works
+    test_hash = pwd_context.hash("test")
+    USE_BCRYPT = True
+    logger.info("Using bcrypt for password hashing")
+except Exception as e:
+    logger.warning(f"bcrypt not available, using fallback hashing: {e}")
+    USE_BCRYPT = False
+
+def get_password_hash(password: str) -> str:
+    """Hash a password using the best available method"""
+    try:
+        if not isinstance(password, str):
+            password = str(password)
+        
+        if USE_BCRYPT:
+            # Use bcrypt if available
+            password_bytes = password.encode('utf-8')
+            if len(password_bytes) > 72:
+                password_bytes = password_bytes[:72]
+                password = password_bytes.decode('utf-8', errors='ignore')
+            return pwd_context.hash(password)
+        else:
+            # Use fallback hashing
+            return simple_hash_password(password)
+    except Exception as e:
+        logger.error(f"Error hashing password: {e}")
+        # Final fallback
+        return simple_hash_password(password)
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """Verify a password against its hash"""
+    try:
+        if not isinstance(plain_password, str):
+            plain_password = str(plain_password)
+        
+        if USE_BCRYPT and not hashed_password.startswith(':'):
+            # Try bcrypt first if the hash looks like bcrypt
+            try:
+                password_bytes = plain_password.encode('utf-8')
+                if len(password_bytes) > 72:
+                    password_bytes = password_bytes[:72]
+                    plain_password = password_bytes.decode('utf-8', errors='ignore')
+                return pwd_context.verify(plain_password, hashed_password)
+            except Exception:
+                pass
+        
+        # Try fallback hash verification
+        return simple_verify_password(plain_password, hashed_password)
+            
+    except Exception as e:
+        logger.error(f"Error verifying password: {e}")
+        return False
 
 # User model
 class User(Base):
@@ -57,7 +137,7 @@ class User(Base):
     hashed_password = Column(String)
     role = Column(String)  
 
-Base.metadata.create_all(bind=engine)
+# Database tables will be created at the end of the file
 
 # Pydantic schemas
 class UserCreate(BaseModel):
@@ -72,16 +152,39 @@ class Token(BaseModel):
 # FastAPI app
 app = FastAPI()
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("negokart.backend")
+# CORS configuration
+allowed_origins = [
+    "https://negokart.vercel.app", 
+    "https://your-app-name.vercel.app", 
+    "http://localhost:5173", 
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000"
+]
+
+# Add environment-based origins
+env_origins = os.getenv("ALLOWED_ORIGINS", "").split(",")
+if env_origins and env_origins[0]:
+    allowed_origins.extend([origin.strip() for origin in env_origins if origin.strip()])
+
+logger.info(f"CORS allowed origins: {allowed_origins}")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  
+    allow_origins=allowed_origins,  
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+
+# Add request logging middleware for debugging
+@app.middleware("http")
+async def log_requests(request, call_next):
+    logger.info(f"Request: {request.method} {request.url}")
+    logger.info(f"Origin: {request.headers.get('origin', 'No origin header')}")
+    response = await call_next(request)
+    logger.info(f"Response status: {response.status_code}")
+    return response
 
 def get_db():
     db = SessionLocal()
@@ -93,29 +196,96 @@ def get_db():
 # Registration endpoint
 @app.post("/register")
 def register(user: UserCreate, db: Session = Depends(get_db)):
-    db_user = db.query(User).filter(User.username == user.username).first()
-    if db_user:
-        raise HTTPException(status_code=400, detail="Username already registered")
-    hashed_password = get_password_hash(user.password)
-    db_user = User(username=user.username, hashed_password=hashed_password, role=user.role)
-    db.add(db_user)
-    db.commit()
-    db.refresh(db_user)
-    return {"message": "User registered successfully"}
+    try:
+        # Validate input
+        if not user.username or len(user.username.strip()) < 3:
+            raise HTTPException(status_code=400, detail="Username must be at least 3 characters long")
+        
+        if not user.password or len(user.password) < 6:
+            raise HTTPException(status_code=400, detail="Password must be at least 6 characters long")
+        
+        if user.role not in ["retailer", "wholesaler"]:
+            raise HTTPException(status_code=400, detail="Role must be either 'retailer' or 'wholesaler'")
+        
+        # Check if user already exists
+        db_user = db.query(User).filter(User.username == user.username).first()
+        if db_user:
+            raise HTTPException(status_code=400, detail="Username already registered")
+        
+        # Hash password and create user
+        hashed_password = get_password_hash(user.password)
+        db_user = User(
+            username=user.username.strip(), 
+            hashed_password=hashed_password, 
+            role=user.role
+        )
+        db.add(db_user)
+        db.commit()
+        db.refresh(db_user)
+        
+        logger.info(f"User registered successfully: {user.username}")
+        return {"message": "User registered successfully", "user_id": db_user.id}
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Registration error: {e}")
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Registration failed")
 
 # Login endpoint
 @app.post("/login", response_model=Token)
 def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.username == form_data.username).first()
-    if not user or not verify_password(form_data.password, user.hashed_password):
-        raise HTTPException(status_code=401, detail="Incorrect username or password")
-    token_data = {"sub": user.username, "role": user.role}
-    access_token = jwt.encode(token_data, SECRET_KEY, algorithm=ALGORITHM)
-    return {"access_token": access_token, "token_type": "bearer"}
+    try:
+        # Validate input
+        if not form_data.username or not form_data.password:
+            raise HTTPException(status_code=400, detail="Username and password are required")
+        
+        # Find user
+        user = db.query(User).filter(User.username == form_data.username).first()
+        if not user:
+            logger.warning(f"Login attempt with non-existent username: {form_data.username}")
+            raise HTTPException(status_code=401, detail="Incorrect username or password")
+        
+        # Verify password
+        password_valid = verify_password(form_data.password, user.hashed_password)
+        if not password_valid:
+            logger.warning(f"Invalid password attempt for user: {form_data.username}")
+            raise HTTPException(status_code=401, detail="Incorrect username or password")
+            
+        # Generate JWT token
+        token_data = {
+            "sub": user.username, 
+            "role": user.role,
+            "user_id": user.id,
+            "exp": datetime.utcnow().timestamp() + 86400  # 24 hours
+        }
+        access_token = jwt.encode(token_data, SECRET_KEY, algorithm=ALGORITHM)
+        
+        logger.info(f"User logged in successfully: {user.username}")
+        return {"access_token": access_token, "token_type": "bearer"}
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Login error: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/")
 def read_root():
     return {"message": "Hello, AI Negotiator Backend!"}
+
+@app.get("/health")
+def health_check():
+    logger.info("Health check endpoint accessed")
+    db_type = "PostgreSQL" if DATABASE_URL and "postgresql" in DATABASE_URL else "SQLite"
+    return {
+        "status": "healthy", 
+        "message": "Backend is running", 
+        "database_type": db_type,
+        "database_url": DATABASE_URL[:20] + "..." if DATABASE_URL else "SQLite"
+    }
+
 
 # Product list model
 class ProductList(Base):
@@ -124,7 +294,7 @@ class ProductList(Base):
     retailer_id = Column(Integer)
     products = Column(String)  
 
-Base.metadata.create_all(bind=engine)
+# Database tables will be created at the end of the file
 
 class ProductItem(BaseModel):
     name: str
@@ -176,7 +346,7 @@ class ChatMessage(Base):
     content = Column(String)
     created_at = Column(String, default=lambda: datetime.utcnow().isoformat())
 
-Base.metadata.create_all(bind=engine)
+# Database tables will be created at the end of the file
 
 # Helper to get current user from JWT
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
@@ -198,6 +368,39 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     if user is None:
         raise credentials_exception
     return user
+
+@app.get("/test-auth")
+def test_auth(current_user: User = Depends(get_current_user)):
+    """Test endpoint to verify authentication is working"""
+    return {
+        "message": "Authentication successful",
+        "user": {
+            "username": current_user.username,
+            "role": current_user.role,
+            "id": current_user.id
+        }
+    }
+
+@app.get("/debug/users")
+def debug_users(db: Session = Depends(get_db)):
+    """Debug endpoint to check what users exist in the database"""
+    try:
+        users = db.query(User).all()
+        return {
+            "user_count": len(users),
+            "users": [
+                {
+                    "id": user.id,
+                    "username": user.username,
+                    "role": user.role,
+                    "has_password": bool(user.hashed_password)
+                }
+                for user in users
+            ]
+        }
+    except Exception as e:
+        logger.error(f"Debug users error: {e}")
+        return {"error": str(e)}
 
 # Configuration for local LLM via Ollama
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
@@ -546,3 +749,48 @@ async def send_chat(session_id: int, req: ChatSendRequest, db: Session = Depends
     finalized = maybe_apply_final_json(session_id, current_user.id, ai_text or "", db)
 
     return {"reply": ai_msg.content, "finalized": finalized}
+
+# Database initialization and health check
+def init_database():
+    """Initialize database and create tables"""
+    try:
+        # Test database connection
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        logger.info("Database connection successful")
+        
+        # Create tables
+        Base.metadata.create_all(bind=engine)
+        logger.info("Database tables created successfully")
+        
+        # Create default users if they don't exist
+        db = SessionLocal()
+        try:
+            # Check if any users exist
+            user_count = db.query(User).count()
+            if user_count == 0:
+                logger.info("No users found, creating default users")
+                
+                # Create default retailer with shorter password
+                retailer_password = get_password_hash("retailer")
+                retailer = User(username="retailer", hashed_password=retailer_password, role="retailer")
+                db.add(retailer)
+                
+                # Create default wholesaler with shorter password
+                wholesaler_password = get_password_hash("wholesaler")
+                wholesaler = User(username="wholesaler", hashed_password=wholesaler_password, role="wholesaler")
+                db.add(wholesaler)
+                
+                db.commit()
+                logger.info("Default users created: retailer/retailer, wholesaler/wholesaler")
+            else:
+                logger.info(f"Database initialized with {user_count} existing users")
+        finally:
+            db.close()
+            
+    except Exception as e:
+        logger.error(f"Database initialization failed: {e}")
+        raise
+
+# Initialize database
+init_database()
